@@ -32,6 +32,13 @@ export const electronAPI = {
     downloadUrl: string;
     jarName: string;
     acceptEula: boolean;
+    runInstaller?: boolean;
+    autoDependencies?: Array<{
+      name: string;
+      fileName: string;
+      downloadUrl: string;
+      targetDir: 'mods' | 'plugins';
+    }>;
   }): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('server:setup', payload),
 
@@ -54,25 +61,26 @@ export const electronAPI = {
   },
 
   // Mod management
-  getInstalledMods: (serverPath: string): Promise<Array<{
+  getInstalledMods: (serverPath: string, folder: 'mods' | 'plugins' = 'mods'): Promise<Array<{
     fileName: string;
     name: string;
     enabled: boolean;
     fileSize: number;
     modId?: string;
-  }>> => ipcRenderer.invoke('mods:getInstalled', serverPath),
+  }>> => ipcRenderer.invoke('mods:getInstalled', { serverPath, folder }),
   installMod: (payload: {
     serverPath: string;
     downloadUrl: string;
     fileName: string;
     modId?: string;
     name?: string;
+    folder?: 'mods' | 'plugins';
   }): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('mods:install', payload),
-  toggleMod: (serverPath: string, fileName: string, enable: boolean): Promise<boolean> =>
-    ipcRenderer.invoke('mods:toggle', { serverPath, fileName, enable }),
-  deleteMod: (serverPath: string, fileName: string): Promise<boolean> =>
-    ipcRenderer.invoke('mods:delete', { serverPath, fileName }),
+  toggleMod: (serverPath: string, fileName: string, enable: boolean, folder: 'mods' | 'plugins' = 'mods'): Promise<boolean> =>
+    ipcRenderer.invoke('mods:toggle', { serverPath, fileName, enable, folder }),
+  deleteMod: (serverPath: string, fileName: string, folder: 'mods' | 'plugins' = 'mods'): Promise<boolean> =>
+    ipcRenderer.invoke('mods:delete', { serverPath, fileName, folder }),
 
   // Modlist import/export
   exportModlist: (serverPath: string, defaultName: string): Promise<string | null> =>

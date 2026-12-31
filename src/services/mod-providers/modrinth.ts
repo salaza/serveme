@@ -1,4 +1,4 @@
-import { ModItem, MinecraftLoader, ClientModToDownload } from '../../types';
+import { ModItem, MinecraftLoader, ClientModToDownload, ModSortOption } from '../../types';
 
 export interface ModrinthSearchResult {
   hits: Array<{
@@ -70,10 +70,12 @@ export async function searchModrinth(
   category?: string,
   hideClientOnly: boolean = true,
   limit: number = 20,
-  offset: number = 0
+  offset: number = 0,
+  sortBy: ModSortOption = 'relevance'
 ): Promise<{ mods: ModItem[]; total: number }> {
+  const projectType = loader === 'paper' || loader === 'purpur' ? 'plugin' : 'mod';
   const facets: string[][] = [
-    ['project_type:mod']
+    [`project_type:${projectType}`]
   ];
 
   if (hideClientOnly) {
@@ -95,7 +97,7 @@ export async function searchModrinth(
   }
 
   const facetParam = encodeURIComponent(JSON.stringify(facets));
-  const url = `https://api.modrinth.com/v2/search?query=${encodeURIComponent(query)}&facets=${facetParam}&limit=${limit}&offset=${offset}&index=relevance`;
+  const url = `https://api.modrinth.com/v2/search?query=${encodeURIComponent(query)}&facets=${facetParam}&limit=${limit}&offset=${offset}&index=${encodeURIComponent(sortBy)}`;
 
   const response = await fetch(url, {
     headers: {
@@ -295,5 +297,133 @@ export async function resolveModDependencies(
   }
 
   return resolvedDeps;
+}
+
+export type LoaderModCounts = Partial<Record<MinecraftLoader, number>>;
+
+const loaderModCountsCache = new Map<string, LoaderModCounts>();
+
+/**
+ * Fetches total available server-compatible mods (or plugins for Paper/Purpur)
+ * on Modrinth for each loader and a specific Minecraft version.
+ */
+export async function fetchModCountsByLoader(
+  gameVersion: string,
+  signal?: AbortSignal
+): Promise<LoaderModCounts> {
+  if (!gameVersion) return {};
+  if (loaderModCountsCache.has(gameVersion)) {
+    return loaderModCountsCache.get(gameVersion)!;
+  }
+
+  const queries: Array<{ id: MinecraftLoader; facets: string[][] }> = [
+    {
+      id: 'fabric',
+      facets: [['project_type:mod'], ['server_side:required', 'server_side:optional'], ['categories:fabric'], [`versions:${gameVersion}`]]
+    },
+    {
+      id: 'neoforge',
+      facets: [['project_type:mod'], ['server_side:required', 'server_side:optional'], ['categories:neoforge'], [`versions:${gameVersion}`]]
+    },
+    {
+      id: 'forge',
+      facets: [['project_type:mod'], ['server_side:required', 'server_side:optional'], ['categories:forge'], [`versions:${gameVersion}`]]
+    },
+    {
+      id: 'paper',
+      facets: [['project_type:plugin'], ['categories:paper'], [`versions:${gameVersion}`]]
+    },
+    {
+      id: 'purpur',
+      facets: [['project_type:plugin'], ['categories:purpur'], [`versions:${gameVersion}`]]
+    }
+  ];
+
+  const counts: LoaderModCounts = {};
+  let succeededCount = 0;
+
+  await Promise.all(
+    queries.map(async ({ id, facets }) => {
+      try {
+        const url = `https://api.modrinth.com/v2/search?limit=0&facets=${encodeURIComponent(JSON.stringify(facets))}`;
+        const res = await fetch(url, {
+          headers: {
+            'User-Agent': 'ServeMe/1.0.0'
+          },
+          signal
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (typeof data?.total_hits === 'number') {
+          counts[id] = data.total_hits;
+          succeededCount++;
+        }
+      } catch (err: any) {
+        if (signal?.aborted || err?.name === 'AbortError') {
+          throw err;
+        }
+        console.warn(`Failed to fetch Modrinth count for ${id} (${gameVersion}):`, err);
+      }
+    })
+  );
+
+  if (succeededCount === queries.length && !signal?.aborted) {
+    loaderModCountsCache.set(gameVersion, counts);
+  }
+
+  return counts;
+}
+
+export interface AutoLoaderDependency {
+  name: string;
+  fileName: string;
+  downloadUrl: string;
+  targetDir: 'mods' | 'plugins';
+}
+
+/**
+ * Resolves required base library mods for a Minecraft modloader (e.g. Fabric API, QSL).
+ */
+export async function fetchLoaderBaseDependencies(
+  gameVersion: string,
+  loader: MinecraftLoader
+): Promise<AutoLoaderDependency[]> {
+  if (!gameVersion) return [];
+  try {
+    if (loader === 'fabric') {
+      const versions = await getModrinthProjectVersions('fabric-api', gameVersion, 'fabric');
+      if (versions.length === 0) return [];
+      const primaryFile = versions[0].files.find(f => f.primary) || versions[0].files[0];
+      if (!primaryFile) return [];
+      return [
+        {
+          name: 'Fabric API',
+          fileName: primaryFile.filename,
+          downloadUrl: primaryFile.url,
+          targetDir: 'mods'
+        }
+      ];
+    }
+
+    if (loader === 'quilt') {
+      const versions = await getModrinthProjectVersions('qsl', gameVersion, 'quilt');
+      if (versions.length === 0) return [];
+      const primaryFile = versions[0].files.find(f => f.primary) || versions[0].files[0];
+      if (!primaryFile) return [];
+      return [
+        {
+          name: 'Quilt Standard Libraries (QSL)',
+          fileName: primaryFile.filename,
+          downloadUrl: primaryFile.url,
+          targetDir: 'mods'
+        }
+      ];
+    }
+
+    return [];
+  } catch (err) {
+    console.warn(`Could not resolve base dependencies for ${loader} ${gameVersion}:`, err);
+    return [];
+  }
 }
 

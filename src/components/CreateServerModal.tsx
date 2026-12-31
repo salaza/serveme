@@ -3,14 +3,22 @@ import { ServerInstance, GameType, MinecraftLoader, AppSettings, JavaVersionInfo
 import {
   fetchMinecraftVersions,
   fetchFabricLoaders,
-  fetchPaperBuilds,
+  fetchFabricInstallerVersion,
+  fetchLatestPaperDownload,
+  fetchForgeInstaller,
+  fetchNeoForgeInstaller,
   getFabricServerDownloadUrl,
-  getPaperServerDownloadUrl,
   getPurpurServerDownloadUrl,
   getVanillaServerDownloadUrl,
   getRequiredJavaVersion,
   MinecraftVersionItem
 } from '../services/minecraft-meta';
+import {
+  fetchModCountsByLoader,
+  fetchLoaderBaseDependencies,
+  AutoLoaderDependency,
+  LoaderModCounts
+} from '../services/mod-providers/modrinth';
 import {
   X,
   Folder,
@@ -26,7 +34,8 @@ import {
   Gamepad2,
   Layers,
   Shield,
-  Gauge
+  Gauge,
+  Package
 } from 'lucide-react';
 
 interface CreateServerModalProps {
@@ -76,6 +85,8 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
   const [fabricLoaders, setFabricLoaders] = useState<Array<{ version: string; stable: boolean }>>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [loadingLoaders, setLoadingLoaders] = useState(false);
+  const [modCounts, setModCounts] = useState<LoaderModCounts>({});
+  const [loadingModCounts, setLoadingModCounts] = useState(false);
 
   // Setup / creation progress state
   const [isInstalling, setIsInstalling] = useState(false);
@@ -160,6 +171,29 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
         .finally(() => setLoadingLoaders(false));
     }
   }, [loader, mcVersion]);
+
+  // Fetch available Modrinth mod/plugin counts per loader for the selected MC version
+  useEffect(() => {
+    if (!isOpen || gameType !== 'minecraft' || !mcVersion) return;
+    const controller = new AbortController();
+    setLoadingModCounts(true);
+
+    fetchModCountsByLoader(mcVersion, controller.signal)
+      .then((counts) => {
+        if (!controller.signal.aborted) {
+          setModCounts(counts);
+          setLoadingModCounts(false);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && err?.name !== 'AbortError') {
+          setModCounts({});
+          setLoadingModCounts(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [isOpen, gameType, mcVersion]);
 
   if (!isOpen) return null;
 
@@ -248,20 +282,48 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
 
       let downloadUrl = '';
       let jarName = 'server.jar';
+      let runInstaller = false;
+      let resolvedLoaderVersion: string | undefined;
+      let autoDependencies: AutoLoaderDependency[] = [];
 
       if (loader === 'fabric') {
         const lVersion = loaderVersion || '0.16.10';
-        downloadUrl = getFabricServerDownloadUrl(mcVersion, lVersion);
+        setInstallStatus('Resolving Fabric installer & loader...');
+        const instVersion = await fetchFabricInstallerVersion();
+        downloadUrl = getFabricServerDownloadUrl(mcVersion, lVersion, instVersion);
         jarName = 'fabric-server-launch.jar';
+        resolvedLoaderVersion = lVersion;
+
+        setInstallStatus('Resolving Fabric API dependency...');
+        autoDependencies = await fetchLoaderBaseDependencies(mcVersion, 'fabric');
+      } else if (loader === 'forge') {
+        setInstallStatus('Resolving Forge installer...');
+        const forgeInstaller = await fetchForgeInstaller(mcVersion);
+        if (!forgeInstaller) {
+          throw new Error(`No Forge build available for Minecraft ${mcVersion}`);
+        }
+        downloadUrl = forgeInstaller.installerUrl;
+        jarName = forgeInstaller.installerFileName;
+        resolvedLoaderVersion = forgeInstaller.loaderVersion;
+        runInstaller = true;
+      } else if (loader === 'neoforge') {
+        setInstallStatus('Resolving NeoForge installer...');
+        const neoforgeInstaller = await fetchNeoForgeInstaller(mcVersion);
+        if (!neoforgeInstaller) {
+          throw new Error(`No NeoForge build available for Minecraft ${mcVersion}`);
+        }
+        downloadUrl = neoforgeInstaller.installerUrl;
+        jarName = neoforgeInstaller.installerFileName;
+        resolvedLoaderVersion = neoforgeInstaller.loaderVersion;
+        runInstaller = true;
       } else if (loader === 'paper') {
         setInstallStatus('Fetching latest Paper build...');
-        const builds = await fetchPaperBuilds(mcVersion);
-        if (builds.length === 0) {
+        const paperBuild = await fetchLatestPaperDownload(mcVersion);
+        if (!paperBuild) {
           throw new Error(`No Paper builds available for Minecraft ${mcVersion}`);
         }
-        const latestBuild = builds[0];
-        downloadUrl = getPaperServerDownloadUrl(mcVersion, latestBuild);
-        jarName = `paper-${mcVersion}-${latestBuild}.jar`;
+        downloadUrl = paperBuild.downloadUrl;
+        jarName = paperBuild.fileName;
       } else if (loader === 'purpur') {
         downloadUrl = getPurpurServerDownloadUrl(mcVersion);
         jarName = `purpur-${mcVersion}.jar`;
@@ -271,12 +333,13 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
         if (!vUrl) throw new Error(`Could not find vanilla jar URL for ${mcVersion}`);
         downloadUrl = vUrl;
         jarName = `minecraft_server.${mcVersion}.jar`;
-      } else {
-        setInstallStatus('Configuring Forge/NeoForge launcher...');
-        jarName = 'server.jar';
       }
 
-      setInstallStatus(`Downloading ${jarName} & initializing server environment...`);
+      setInstallStatus(
+        runInstaller
+          ? `Downloading ${jarName} & installing ${loader} dependencies...`
+          : `Downloading ${jarName} & initializing server environment...`
+      );
 
       const newServer: ServerInstance = {
         id: `srv-${Date.now()}`,
@@ -285,7 +348,7 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
         path: serverPath,
         version: mcVersion,
         loader,
-        loaderVersion: loader === 'fabric' ? loaderVersion : undefined,
+        loaderVersion: resolvedLoaderVersion,
         port,
         ramMin,
         ramMax,
@@ -298,7 +361,9 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
         server: newServer,
         downloadUrl,
         jarName,
-        acceptEula
+        acceptEula,
+        runInstaller,
+        autoDependencies
       });
 
       if (!result.success) {
@@ -616,38 +681,90 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
             <>
               {/* Loader Selection */}
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-2">
-                  Select Mod Loader / Server Type
-                </label>
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
-                  {loaderOptions.map((opt) => (
-                    <div
-                      key={opt.id}
-                      onClick={() => !isInstalling && setLoader(opt.id)}
-                      className={`p-3 rounded-xl border cursor-pointer transition flex flex-col justify-between ${
-                        loader === opt.id
-                          ? 'bg-emerald-950/30 border-emerald-500/80 text-white shadow-sm'
-                          : 'bg-slate-950/40 border-slate-800 hover:border-slate-700 text-slate-400'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between mb-1">
-                          <span className="font-bold text-xs text-slate-200">{opt.name}</span>
-                          <span
-                            className={`text-[9px] px-1.5 py-0.5 rounded font-mono ${
-                              loader === opt.id
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {opt.badge}
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 line-clamp-2">{opt.desc}</p>
-                      </div>
-                    </div>
-                  ))}
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="text-xs font-semibold text-slate-300">
+                    Select Mod Loader / Server Type
+                  </label>
+                  <span className="text-[10px] text-slate-400 flex items-center gap-1.5">
+                    {loadingModCounts ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin text-emerald-400" />
+                        <span>Checking Modrinth for {mcVersion}...</span>
+                      </>
+                    ) : (
+                      <span>
+                        Modrinth availability for <span className="font-mono text-slate-300">{mcVersion}</span>
+                      </span>
+                    )}
+                  </span>
                 </div>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5">
+                  {loaderOptions.map((opt) => {
+                    const isPluginLoader = opt.id === 'paper' || opt.id === 'purpur';
+                    const count = modCounts[opt.id];
+                    return (
+                      <div
+                        key={opt.id}
+                        onClick={() => !isInstalling && setLoader(opt.id)}
+                        className={`p-3 rounded-xl border cursor-pointer transition flex flex-col justify-between ${
+                          loader === opt.id
+                            ? 'bg-emerald-950/30 border-emerald-500/80 text-white shadow-sm'
+                            : 'bg-slate-950/40 border-slate-800 hover:border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="font-bold text-xs text-slate-200">{opt.name}</span>
+                            <span
+                              className={`text-[9px] px-1.5 py-0.5 rounded font-mono ${
+                                loader === opt.id
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {opt.badge}
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-slate-400 line-clamp-2">{opt.desc}</p>
+                        </div>
+
+                        <div className="mt-2.5 pt-2 border-t border-slate-800/70 flex items-center gap-1.5 text-[10px]">
+                          {opt.id === 'vanilla' ? (
+                            <span className="text-slate-500">No mod support</span>
+                          ) : loadingModCounts ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin text-slate-500" />
+                              <span className="text-slate-500">Loading...</span>
+                            </>
+                          ) : typeof count === 'number' ? (
+                            <span
+                              className={`flex items-center gap-1.5 ${
+                                count === 0
+                                  ? 'text-amber-400/80'
+                                  : loader === opt.id
+                                  ? 'text-emerald-400'
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              <Package className="w-3 h-3 shrink-0" />
+                              <span className="font-mono font-semibold">{count.toLocaleString()}</span>
+                              <span>{isPluginLoader ? (count === 1 ? 'plugin' : 'plugins') : count === 1 ? 'mod' : 'mods'}</span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">Unavailable</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-slate-400 mt-2">
+                  {loader === 'fabric' && 'Auto-installs Fabric Loader + Fabric API.'}
+                  {loader === 'forge' && 'Auto-installs Forge installer & server libraries.'}
+                  {loader === 'neoforge' && 'Auto-installs NeoForge installer & server libraries.'}
+                  {(loader === 'paper' || loader === 'purpur') && 'Auto-installs server jar & plugins/ directory.'}
+                  {loader === 'vanilla' && 'Installs official Mojang server jar.'}
+                </p>
               </div>
 
               {/* Version & Java Selectors */}
@@ -668,6 +785,34 @@ export const CreateServerModal: React.FC<CreateServerModalProps> = ({
                       </option>
                     ))}
                   </select>
+                  {(() => {
+                    const selectedLoaderOption = loaderOptions.find((o) => o.id === loader);
+                    const isPlugin = loader === 'paper' || loader === 'purpur';
+                    const count = modCounts[loader];
+                    if (loader === 'vanilla') {
+                      return (
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          Vanilla does not support mods or plugins.
+                        </p>
+                      );
+                    }
+                    if (loadingModCounts) {
+                      return (
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          Checking available {isPlugin ? 'plugins' : 'mods'} for {mcVersion}...
+                        </p>
+                      );
+                    }
+                    if (typeof count === 'number') {
+                      const unit = isPlugin ? (count === 1 ? 'plugin' : 'plugins') : count === 1 ? 'mod' : 'mods';
+                      return (
+                        <p className={`text-[10px] mt-1 ${count > 0 ? 'text-emerald-400/90' : 'text-amber-400/80'}`}>
+                          {count.toLocaleString()} {unit} available for {selectedLoaderOption?.name} {mcVersion} (Modrinth)
+                        </p>
+                      );
+                    }
+                    return null;
+                  })()}
                 </div>
 
                 <div>

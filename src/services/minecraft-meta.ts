@@ -66,22 +66,150 @@ export async function fetchFabricLoaders(gameVersion: string): Promise<Array<{ v
   }
 }
 
+let cachedFabricInstallerVersion: string | null = null;
+
+export async function fetchFabricInstallerVersion(): Promise<string> {
+  if (cachedFabricInstallerVersion) return cachedFabricInstallerVersion;
+  try {
+    const res = await fetch('https://meta.fabricmc.net/v2/versions/installer');
+    if (!res.ok) throw new Error('Failed to fetch Fabric installer versions');
+    const data = await res.json();
+    const stable = (data || []).find((i: any) => i.stable && i.version);
+    const ver = stable?.version || data?.[0]?.version || '1.0.1';
+    cachedFabricInstallerVersion = ver;
+    return ver;
+  } catch (err) {
+    console.warn('Error fetching Fabric installer version, using fallback:', err);
+    return '1.0.1';
+  }
+}
+
+export interface PaperBuildDownload {
+  build: number;
+  fileName: string;
+  downloadUrl: string;
+  channel: string;
+}
+
+export async function fetchLatestPaperDownload(gameVersion: string): Promise<PaperBuildDownload | null> {
+  try {
+    const res = await fetch(`https://fill.papermc.io/v3/projects/paper/versions/${gameVersion}/builds`, {
+      headers: {
+        'User-Agent': 'ServeMe/1.0.0'
+      }
+    });
+    if (!res.ok) return null;
+    const builds = await res.json();
+    if (!Array.isArray(builds) || builds.length === 0) return null;
+
+    const picked =
+      builds.find((b: any) => b.channel === 'STABLE' && b.downloads?.['server:default']?.url) ||
+      builds.find((b: any) => b.downloads?.['server:default']?.url);
+    if (!picked) return null;
+
+    const dl = picked.downloads['server:default'];
+    return {
+      build: picked.id,
+      fileName: dl.name || `paper-${gameVersion}-${picked.id}.jar`,
+      downloadUrl: dl.url,
+      channel: picked.channel
+    };
+  } catch (err) {
+    console.warn(`Could not fetch Paper build for ${gameVersion}:`, err);
+    return null;
+  }
+}
+
 export async function fetchPaperBuilds(gameVersion: string): Promise<number[]> {
   try {
-    const res = await fetch(`https://api.papermc.io/v2/projects/paper/versions/${gameVersion}/builds`);
+    const res = await fetch(`https://fill.papermc.io/v3/projects/paper/versions/${gameVersion}/builds`, {
+      headers: {
+        'User-Agent': 'ServeMe/1.0.0'
+      }
+    });
     if (!res.ok) throw new Error('Paper version not found');
-    const data = await res.json();
-    return (data.builds || []).map((b: any) => b.build).reverse();
+    const builds = await res.json();
+    return (Array.isArray(builds) ? builds : []).map((b: any) => b.id);
   } catch (err) {
     console.warn(`Could not fetch Paper builds for ${gameVersion}:`, err);
     return [];
   }
 }
 
-export function getFabricServerDownloadUrl(gameVersion: string, loaderVersion: string): string {
+export interface LoaderInstallerInfo {
+  loaderVersion: string;
+  installerUrl: string;
+  installerFileName: string;
+}
+
+export async function fetchForgeInstaller(gameVersion: string): Promise<LoaderInstallerInfo | null> {
+  try {
+    const res = await fetch('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json');
+    if (!res.ok) throw new Error('Failed to fetch Forge promotions');
+    const data = await res.json();
+    const build = data?.promos?.[`${gameVersion}-recommended`] || data?.promos?.[`${gameVersion}-latest`];
+    if (!build) return null;
+    const forgeVersion = `${gameVersion}-${build}`;
+    return {
+      loaderVersion: forgeVersion,
+      installerUrl: `https://maven.minecraftforge.net/net/minecraftforge/forge/${forgeVersion}/forge-${forgeVersion}-installer.jar`,
+      installerFileName: `forge-${forgeVersion}-installer.jar`
+    };
+  } catch (err) {
+    console.warn(`Could not resolve Forge installer for ${gameVersion}:`, err);
+    return null;
+  }
+}
+
+export async function fetchNeoForgeInstaller(gameVersion: string): Promise<LoaderInstallerInfo | null> {
+  try {
+    if (gameVersion === '1.20.1') {
+      const res = await fetch('https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge');
+      if (!res.ok) throw new Error('Failed to fetch NeoForge legacy versions');
+      const data = await res.json();
+      const matches: string[] = (data?.versions || []).filter((v: string) => v.startsWith('1.20.1-'));
+      if (matches.length === 0) return null;
+      const stable = matches.filter(v => !v.includes('-beta') && !v.includes('-alpha'));
+      const ver = stable.length > 0 ? stable[stable.length - 1] : matches[matches.length - 1];
+      return {
+        loaderVersion: ver,
+        installerUrl: `https://maven.neoforged.net/releases/net/neoforged/forge/${ver}/forge-${ver}-installer.jar`,
+        installerFileName: `forge-${ver}-installer.jar`
+      };
+    }
+
+    const res = await fetch('https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge');
+    if (!res.ok) throw new Error('Failed to fetch NeoForge versions');
+    const data = await res.json();
+    const parts = gameVersion.split('.');
+    const prefix =
+      parts[0] === '1' && parts.length >= 2
+        ? `${parts[1]}.${parts[2] || '0'}.`
+        : `${parts[0]}.${parts[1] || '0'}.${parts[2] || '0'}.`;
+
+    const matches: string[] = (data?.versions || []).filter((v: string) => v.startsWith(prefix));
+    if (matches.length === 0) return null;
+    const stable = matches.filter(v => !v.includes('-beta') && !v.includes('-alpha'));
+    const ver = stable.length > 0 ? stable[stable.length - 1] : matches[matches.length - 1];
+    return {
+      loaderVersion: ver,
+      installerUrl: `https://maven.neoforged.net/releases/net/neoforged/neoforge/${ver}/neoforge-${ver}-installer.jar`,
+      installerFileName: `neoforge-${ver}-installer.jar`
+    };
+  } catch (err) {
+    console.warn(`Could not resolve NeoForge installer for ${gameVersion}:`, err);
+    return null;
+  }
+}
+
+export function getFabricServerDownloadUrl(
+  gameVersion: string,
+  loaderVersion: string,
+  installerVersion: string = '1.0.1'
+): string {
   // Fabric provides direct installer server jar!
-  // Format: https://meta.fabricmc.net/v2/versions/loader/{game_version}/{loader_version}/1.0.1/server/jar
-  return `https://meta.fabricmc.net/v2/versions/loader/${gameVersion}/${loaderVersion}/1.0.1/server/jar`;
+  // Format: https://meta.fabricmc.net/v2/versions/loader/{game_version}/{loader_version}/{installer_version}/server/jar
+  return `https://meta.fabricmc.net/v2/versions/loader/${gameVersion}/${loaderVersion}/${installerVersion}/server/jar`;
 }
 
 export function getPaperServerDownloadUrl(gameVersion: string, build: number): string {

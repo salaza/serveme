@@ -1,4 +1,4 @@
-import { ModItem, MinecraftLoader } from '../../types';
+import { ModItem, MinecraftLoader, ModSortOption } from '../../types';
 
 export function getCurseForgeLoaderType(loader?: MinecraftLoader): number {
   switch (loader) {
@@ -24,6 +24,17 @@ const CURSEFORGE_CATEGORY_MAP: Record<string, number> = {
   library: 4216
 };
 
+function getCurseForgeSortField(sortBy: ModSortOption): string {
+  switch (sortBy) {
+    case 'downloads': return '6'; // TotalDownloads
+    case 'updated': return '3';   // LastUpdated
+    case 'newest': return '11';   // ReleasedDate
+    case 'follows': return '2';   // Popularity
+    case 'relevance':
+    default: return '2';          // Popularity
+  }
+}
+
 export async function searchCurseForge(
   query: string,
   apiKey: string,
@@ -32,7 +43,8 @@ export async function searchCurseForge(
   category?: string,
   hideClientOnly: boolean = true,
   pageSize: number = 20,
-  index: number = 0
+  index: number = 0,
+  sortBy: ModSortOption = 'relevance'
 ): Promise<{ mods: ModItem[]; total: number }> {
   if (!apiKey || apiKey.trim() === '') {
     throw new Error('CurseForge API Key is not configured. Please add your key in Settings or switch to Modrinth (no key required).');
@@ -43,7 +55,7 @@ export async function searchCurseForge(
     classId: '6',  // Mods
     pageSize: pageSize.toString(),
     index: index.toString(),
-    sortField: '2', // Popularity
+    sortField: getCurseForgeSortField(sortBy),
     sortOrder: 'desc'
   });
 
@@ -131,4 +143,72 @@ export async function getCurseForgeModFiles(
   if (!res.ok) throw new Error('Failed to fetch files from CurseForge');
   const data = await res.json();
   return data.data || [];
+}
+
+export interface CurseForgeResolvedDependency {
+  modId: string;
+  name: string;
+  fileName: string;
+  downloadUrl: string;
+}
+
+/**
+ * Recursively resolves required CurseForge dependencies (relationType === 3) for a mod file.
+ */
+export async function resolveCurseForgeDependencies(
+  file: any,
+  apiKey: string,
+  gameVersion?: string,
+  loader?: MinecraftLoader,
+  alreadyIncluded: Set<string> = new Set(),
+  visitedModIds: Set<string> = new Set()
+): Promise<CurseForgeResolvedDependency[]> {
+  const resolved: CurseForgeResolvedDependency[] = [];
+  if (!apiKey || !file?.dependencies || !Array.isArray(file.dependencies)) {
+    return resolved;
+  }
+
+  const requiredDeps = file.dependencies.filter((d: any) => d?.relationType === 3 && d?.modId);
+  for (const dep of requiredDeps) {
+    const depModId = String(dep.modId);
+    if (visitedModIds.has(depModId) || alreadyIncluded.has(depModId)) {
+      continue;
+    }
+    visitedModIds.add(depModId);
+
+    try {
+      const files = await getCurseForgeModFiles(depModId, apiKey, gameVersion, loader);
+      const depFile = files.find((f: any) => f?.downloadUrl && f?.fileName);
+      if (!depFile) continue;
+
+      const lowerFileName = depFile.fileName.toLowerCase();
+      if (alreadyIncluded.has(lowerFileName)) {
+        continue;
+      }
+
+      alreadyIncluded.add(lowerFileName);
+      alreadyIncluded.add(depModId);
+
+      resolved.push({
+        modId: depModId,
+        name: depFile.displayName || depFile.fileName,
+        fileName: depFile.fileName,
+        downloadUrl: depFile.downloadUrl
+      });
+
+      const transitive = await resolveCurseForgeDependencies(
+        depFile,
+        apiKey,
+        gameVersion,
+        loader,
+        alreadyIncluded,
+        visitedModIds
+      );
+      resolved.push(...transitive);
+    } catch (err) {
+      console.warn(`Could not resolve CurseForge dependency ${depModId}:`, err);
+    }
+  }
+
+  return resolved;
 }

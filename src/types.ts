@@ -55,6 +55,8 @@ export interface ServerInstance {
 
 export type ModProvider = 'modrinth' | 'curseforge';
 
+export type ModSortOption = 'relevance' | 'downloads' | 'follows' | 'updated' | 'newest';
+
 export interface ModItem {
   id: string;
   slug: string;

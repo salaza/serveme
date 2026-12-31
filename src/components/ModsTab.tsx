@@ -37,10 +37,14 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
   const [importingBatch, setImportingBatch] = useState(false);
   const [importProgress, setImportProgress] = useState<{ current: number; total: number; name: string } | null>(null);
 
+  const isPluginServer = server.loader === 'paper' || server.loader === 'purpur';
+  const modFolder: 'mods' | 'plugins' = isPluginServer ? 'plugins' : 'mods';
+  const itemLabel = isPluginServer ? 'Plugin' : 'Mod';
+
   const fetchMods = async () => {
     setIsLoading(true);
     try {
-      const list = await window.electronAPI.getInstalledMods(server.path);
+      const list = await window.electronAPI.getInstalledMods(server.path, modFolder);
       setMods(list);
     } catch (err: any) {
       console.error(err);
@@ -51,11 +55,11 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
 
   useEffect(() => {
     fetchMods();
-  }, [server.id, server.path]);
+  }, [server.id, server.path, modFolder]);
 
   const handleToggle = async (mod: InstalledMod) => {
     try {
-      const success = await window.electronAPI.toggleMod(server.path, mod.fileName, !mod.enabled);
+      const success = await window.electronAPI.toggleMod(server.path, mod.fileName, !mod.enabled, modFolder);
       if (success) {
         fetchMods();
       }
@@ -67,7 +71,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
   const handleDelete = async (mod: InstalledMod) => {
     if (!confirm(`Are you sure you want to delete ${mod.fileName}?`)) return;
     try {
-      const success = await window.electronAPI.deleteMod(server.path, mod.fileName);
+      const success = await window.electronAPI.deleteMod(server.path, mod.fileName, modFolder);
       if (success) {
         fetchMods();
       }
@@ -112,7 +116,8 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
               downloadUrl: item.downloadUrl,
               fileName: item.fileName,
               modId: item.id,
-              name: item.name
+              name: item.name,
+              folder: modFolder
             });
           } else {
             // Resolve from Modrinth
@@ -125,7 +130,8 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
                   downloadUrl: file.url,
                   fileName: file.filename,
                   modId: item.id,
-                  name: item.name
+                  name: item.name,
+                  folder: modFolder
                 });
               }
             }
@@ -147,7 +153,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
 
   const handleOpenModsFolder = () => {
     const sep = window.navigator.userAgent.includes('Windows') ? '\\' : '/';
-    window.electronAPI.openFolder(`${server.path}${sep}mods`);
+    window.electronAPI.openFolder(`${server.path}${sep}${modFolder}`);
   };
 
   const filteredMods = mods.filter(m =>
@@ -168,7 +174,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 text-white font-semibold text-sm">
             <Package className="w-4 h-4 text-emerald-400" />
-            <span>Installed Mods</span>
+            <span>Installed {itemLabel}s</span>
             <span className="px-2 py-0.5 rounded-full bg-slate-800 text-emerald-400 text-xs font-mono">
               {mods.length}
             </span>
@@ -226,7 +232,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
             className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg transition flex items-center gap-1.5 shadow-md shadow-emerald-950/40"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Add Mods</span>
+            <span>Add {itemLabel}s</span>
           </button>
         </div>
       </div>
@@ -270,7 +276,7 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
           type="text"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          placeholder="Filter installed mods..."
+          placeholder={`Filter installed ${modFolder}...`}
           className="w-full bg-slate-900/60 border border-slate-800 rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition"
         />
       </div>
@@ -280,13 +286,13 @@ export const ModsTab: React.FC<ModsTabProps> = ({ server, settings }) => {
         {filteredMods.length === 0 ? (
           <div className="text-center py-16 text-slate-500 text-xs flex flex-col items-center justify-center gap-2">
             <Package className="w-8 h-8 text-slate-600 stroke-1" />
-            <p>No mods found in your <span className="font-mono">mods/</span> directory.</p>
+            <p>No {modFolder} found in your <span className="font-mono">{modFolder}/</span> directory.</p>
             <button
               onClick={() => setIsBrowserOpen(true)}
               className="mt-2 text-emerald-400 hover:underline flex items-center gap-1"
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>Browse and install mods</span>
+              <span>Browse and install {modFolder}</span>
             </button>
           </div>
         ) : (

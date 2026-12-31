@@ -182,20 +182,29 @@ function downloadFile(
   return new Promise((resolve, reject) => {
     const file = fs.createWriteStream(destPath);
     const client = url.startsWith('https') ? https : http;
+    let settled = false;
 
-    const request = client.get(url, (response) => {
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      file.close();
+      try { fs.unlinkSync(destPath); } catch {}
+      reject(err);
+    };
+
+    const request = client.get(url, { headers: { 'User-Agent': 'ServeMe/1.0.0' } }, (response) => {
       // Handle redirects
       if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+        settled = true;
         file.close();
         try { fs.unlinkSync(destPath); } catch {}
-        downloadFile(response.headers.location, destPath, onProgress).then(resolve).catch(reject);
+        const redirectUrl = new URL(response.headers.location, url).toString();
+        downloadFile(redirectUrl, destPath, onProgress).then(resolve).catch(reject);
         return;
       }
 
       if (response.statusCode !== 200) {
-        file.close();
-        try { fs.unlinkSync(destPath); } catch {}
-        reject(new Error(`Download failed with status: ${response.statusCode}`));
+        fail(new Error(`Download failed with status: ${response.statusCode}`));
         return;
       }
 
@@ -210,19 +219,64 @@ function downloadFile(
         }
       });
 
+      response.on('error', (err) => fail(err));
       response.pipe(file);
       file.on('finish', () => {
-        file.close();
-        resolve();
+        file.close(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        });
       });
     });
 
-    request.on('error', (err) => {
-      file.close();
-      try { fs.unlinkSync(destPath); } catch {}
-      reject(err);
-    });
+    file.on('error', (err) => fail(err));
+    request.on('error', (err) => fail(err));
   });
+}
+
+function findLoaderArgsFile(serverPath: string): string | null {
+  const argsName = process.platform === 'win32' ? 'win_args.txt' : 'unix_args.txt';
+  const candidateRoots = [
+    ['libraries', 'net', 'neoforged', 'neoforge'],
+    ['libraries', 'net', 'neoforged', 'forge'],
+    ['libraries', 'net', 'minecraftforge', 'forge']
+  ];
+
+  for (const segments of candidateRoots) {
+    const rootDir = path.join(serverPath, ...segments);
+    if (!fs.existsSync(rootDir)) continue;
+    try {
+      const entries = fs.readdirSync(rootDir, { withFileTypes: true })
+        .filter(e => e.isDirectory())
+        .map(e => e.name)
+        .sort()
+        .reverse();
+      for (const verDir of entries) {
+        const candidate = path.join(rootDir, verDir, argsName);
+        if (fs.existsSync(candidate)) {
+          return path.join(...segments, verDir, argsName);
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function findRunnableMinecraftJar(serverPath: string): string {
+  const files = fs.readdirSync(serverPath);
+  const potentialJars = files.filter(f => f.endsWith('.jar') && !f.toLowerCase().includes('installer'));
+  if (potentialJars.length === 0) return 'server.jar';
+
+  return (
+    potentialJars.find(f => f.toLowerCase().includes('forge')) ||
+    potentialJars.find(f => f.toLowerCase().includes('fabric')) ||
+    potentialJars.find(f => f.toLowerCase().includes('paper')) ||
+    potentialJars.find(f => f.toLowerCase().includes('purpur')) ||
+    potentialJars.find(f => f.toLowerCase().includes('server')) ||
+    potentialJars[0]
+  );
 }
 
 async function ensureSteamCMD(onStatus?: (stage: string, percent?: number, details?: string) => void): Promise<string> {
@@ -416,11 +470,18 @@ ipcMain.handle('dialog:selectDirectory', async () => {
 });
 
 // Server Setup (Install Minecraft / Loader)
-ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptEula }: {
+ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptEula, runInstaller, autoDependencies }: {
   server: ServerInstance;
   downloadUrl: string;
   jarName: string;
   acceptEula: boolean;
+  runInstaller?: boolean;
+  autoDependencies?: Array<{
+    name: string;
+    fileName: string;
+    downloadUrl: string;
+    targetDir: 'mods' | 'plugins';
+  }>;
 }) => {
   try {
     const allServers = loadServers();
@@ -432,10 +493,10 @@ ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptE
       fs.mkdirSync(server.path, { recursive: true });
     }
 
-    // Ensure mods directory exists
-    const modsDir = path.join(server.path, 'mods');
-    if (!fs.existsSync(modsDir)) {
-      fs.mkdirSync(modsDir, { recursive: true });
+    const isPluginServer = server.loader === 'paper' || server.loader === 'purpur';
+    const contentDir = path.join(server.path, isPluginServer ? 'plugins' : 'mods');
+    if (!fs.existsSync(contentDir)) {
+      fs.mkdirSync(contentDir, { recursive: true });
     }
 
     // Accept EULA
@@ -447,7 +508,7 @@ ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptE
     const propsPath = path.join(server.path, 'server.properties');
     if (!fs.existsSync(propsPath)) {
       const defaultProps = [
-        `# Minecraft server properties generated by Game Server Builder`,
+        `# Minecraft server properties generated by ServeMe`,
         `server-port=${server.port}`,
         `motd=${server.name}`,
         `difficulty=easy`,
@@ -463,7 +524,11 @@ ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptE
       fs.writeFileSync(propsPath, defaultProps, 'utf-8');
     }
 
-    // Download server jar
+    const hasDeps = Array.isArray(autoDependencies) && autoDependencies.length > 0;
+    const downloadScale = runInstaller ? 0.5 : hasDeps ? 0.75 : 1;
+    const javaBin = server.javaPath || 'java';
+
+    // Download server jar or loader installer
     const destJar = path.join(server.path, jarName);
     if (downloadUrl) {
       mainWindow?.webContents.send('server:setupProgress', {
@@ -475,15 +540,90 @@ ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptE
         mainWindow?.webContents.send('server:setupProgress', {
           serverId: server.id,
           stage: `Downloading ${jarName}...`,
-          percent: pct,
+          percent: Math.round(pct * downloadScale),
           details: `${formatBytes(downloaded)} / ${formatBytes(total)}`
         });
       });
     }
 
+    // Run Forge / NeoForge installer to download loader libraries & dependencies
+    if (runInstaller && fs.existsSync(destJar)) {
+      mainWindow?.webContents.send('server:setupProgress', {
+        serverId: server.id,
+        stage: `Installing ${server.loader} libraries & server dependencies...`,
+        percent: 55
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const proc = spawn(javaBin, ['-jar', destJar, '--installServer'], {
+          cwd: server.path,
+          shell: false
+        });
+
+        let lastLine = '';
+        let progressPct = 55;
+        const handleChunk = (chunk: Buffer) => {
+          const lines = chunk.toString().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+          if (lines.length === 0) return;
+          lastLine = lines[lines.length - 1];
+          progressPct = Math.min(85, progressPct + 1);
+          mainWindow?.webContents.send('server:setupProgress', {
+            serverId: server.id,
+            stage: `Installing ${server.loader} libraries & server dependencies...`,
+            percent: progressPct,
+            details: lastLine
+          });
+        };
+
+        proc.stdout.on('data', handleChunk);
+        proc.stderr.on('data', handleChunk);
+        proc.on('error', (err) => reject(new Error(`Failed to run ${server.loader} installer with Java: ${err.message}`)));
+        proc.on('close', (code) => {
+          if (code === 0) {
+            resolve();
+          } else {
+            reject(new Error(`${server.loader} installer exited with code ${code}${lastLine ? `: ${lastLine}` : ''}`));
+          }
+        });
+      });
+
+      // Clean up installer jar and its log
+      try { fs.unlinkSync(destJar); } catch {}
+      try { fs.unlinkSync(`${destJar}.log`); } catch {}
+    }
+
+    // Download required base loader dependencies (e.g. Fabric API, QSL)
+    if (hasDeps && autoDependencies) {
+      const baseStart = runInstaller ? 86 : 76;
+      const baseRange = 12;
+      for (let i = 0; i < autoDependencies.length; i++) {
+        const dep = autoDependencies[i];
+        const targetFolder = path.join(server.path, dep.targetDir);
+        if (!fs.existsSync(targetFolder)) {
+          fs.mkdirSync(targetFolder, { recursive: true });
+        }
+        const depDest = path.join(targetFolder, dep.fileName);
+        const pct = Math.round(baseStart + (i / autoDependencies.length) * baseRange);
+        mainWindow?.webContents.send('server:setupProgress', {
+          serverId: server.id,
+          stage: `Installing ${dep.name}...`,
+          percent: pct,
+          details: dep.fileName
+        });
+        try {
+          await downloadFile(dep.downloadUrl, depDest);
+        } catch (depErr) {
+          console.warn(`Failed to auto-install base dependency ${dep.name}:`, depErr);
+        }
+      }
+    }
+
     // Create start.bat for Windows
-    const javaBin = server.javaPath || 'java';
-    const batContent = `@echo off\ntitle ${server.name}\n"${javaBin}" -Xms${server.ramMin}G -Xmx${server.ramMax}G -jar "${jarName}" nogui\npause\n`;
+    const argsFile = findLoaderArgsFile(server.path);
+    const launchJar = argsFile ? '' : runInstaller ? findRunnableMinecraftJar(server.path) : jarName;
+    const batContent = argsFile
+      ? `@echo off\ntitle ${server.name}\n"${javaBin}" -Xms${server.ramMin}G -Xmx${server.ramMax}G @${argsFile} nogui\npause\n`
+      : `@echo off\ntitle ${server.name}\n"${javaBin}" -Xms${server.ramMin}G -Xmx${server.ramMax}G -jar "${launchJar}" nogui\npause\n`;
     fs.writeFileSync(path.join(server.path, 'start.bat'), batContent, 'utf-8');
 
     // Save server instance
@@ -495,6 +635,12 @@ ipcMain.handle('server:setup', async (_, { server, downloadUrl, jarName, acceptE
       servers.push(server);
     }
     saveServersToDisk(servers);
+
+    mainWindow?.webContents.send('server:setupProgress', {
+      serverId: server.id,
+      stage: 'Server installation complete!',
+      percent: 100
+    });
 
     return { success: true };
   } catch (err: any) {
@@ -657,15 +803,7 @@ ipcMain.handle('server:start', async (_, serverId: string) => {
   }
 
   // Minecraft Server handling
-  let jarName = 'server.jar';
-  const files = fs.readdirSync(server.path);
-  const potentialJars = files.filter(f => f.endsWith('.jar') && !f.includes('installer'));
-  if (potentialJars.length > 0) {
-    // Prefer fabric-server-launch.jar, paper-*.jar, server.jar
-    const preferred = potentialJars.find(f => f.includes('server') || f.includes('fabric') || f.includes('paper')) || potentialJars[0];
-    jarName = preferred;
-  }
-
+  const argsFile = findLoaderArgsFile(server.path);
   const javaExec = server.javaPath || 'java';
   const args = [
     `-Xms${server.ramMin}G`,
@@ -685,7 +823,12 @@ ipcMain.handle('server:start', async (_, serverId: string) => {
     args.push(...server.jvmArgs.trim().split(/\s+/));
   }
 
-  args.push('-jar', jarName, 'nogui');
+  if (argsFile) {
+    args.push(`@${argsFile}`, 'nogui');
+  } else {
+    const jarName = findRunnableMinecraftJar(server.path);
+    args.push('-jar', jarName, 'nogui');
+  }
 
   try {
     const child = spawn(javaExec, args, {
@@ -815,9 +958,11 @@ ipcMain.handle('server:command', async (_, { serverId, command }: { serverId: st
   return { success: true };
 });
 
-// Mod management
-ipcMain.handle('mods:getInstalled', async (_, serverPath: string) => {
-  const modsDir = path.join(serverPath, 'mods');
+// Mod / Plugin management
+ipcMain.handle('mods:getInstalled', async (_, payload: string | { serverPath: string; folder?: 'mods' | 'plugins' }) => {
+  const serverPath = typeof payload === 'string' ? payload : payload.serverPath;
+  const folder = typeof payload === 'string' ? 'mods' : (payload.folder || 'mods');
+  const modsDir = path.join(serverPath, folder);
   if (!fs.existsSync(modsDir)) return [];
 
   const files = fs.readdirSync(modsDir);
@@ -837,13 +982,14 @@ ipcMain.handle('mods:getInstalled', async (_, serverPath: string) => {
     });
 });
 
-ipcMain.handle('mods:install', async (_, { serverPath, downloadUrl, fileName }: {
+ipcMain.handle('mods:install', async (_, { serverPath, downloadUrl, fileName, folder = 'mods' }: {
   serverPath: string;
   downloadUrl: string;
   fileName: string;
+  folder?: 'mods' | 'plugins';
 }) => {
   try {
-    const modsDir = path.join(serverPath, 'mods');
+    const modsDir = path.join(serverPath, folder);
     if (!fs.existsSync(modsDir)) {
       fs.mkdirSync(modsDir, { recursive: true });
     }
@@ -857,12 +1003,13 @@ ipcMain.handle('mods:install', async (_, { serverPath, downloadUrl, fileName }: 
   }
 });
 
-ipcMain.handle('mods:toggle', async (_, { serverPath, fileName, enable }: {
+ipcMain.handle('mods:toggle', async (_, { serverPath, fileName, enable, folder = 'mods' }: {
   serverPath: string;
   fileName: string;
   enable: boolean;
+  folder?: 'mods' | 'plugins';
 }) => {
-  const modsDir = path.join(serverPath, 'mods');
+  const modsDir = path.join(serverPath, folder);
   const oldPath = path.join(modsDir, fileName);
   if (!fs.existsSync(oldPath)) return false;
 
@@ -878,8 +1025,12 @@ ipcMain.handle('mods:toggle', async (_, { serverPath, fileName, enable }: {
   return true;
 });
 
-ipcMain.handle('mods:delete', async (_, { serverPath, fileName }: { serverPath: string; fileName: string }) => {
-  const target = path.join(serverPath, 'mods', fileName);
+ipcMain.handle('mods:delete', async (_, { serverPath, fileName, folder = 'mods' }: {
+  serverPath: string;
+  fileName: string;
+  folder?: 'mods' | 'plugins';
+}) => {
+  const target = path.join(serverPath, folder, fileName);
   if (fs.existsSync(target)) {
     fs.unlinkSync(target);
     return true;

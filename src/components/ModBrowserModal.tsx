@@ -1,11 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { ServerInstance, ModItem, ModProvider, AppSettings } from '../types';
+import { ServerInstance, ModItem, ModProvider, ModSortOption, AppSettings } from '../types';
 import {
   searchModrinth,
   getModrinthProjectVersions,
+  resolveModDependencies,
   POPULAR_MOD_CATEGORIES
 } from '../services/mod-providers/modrinth';
-import { searchCurseForge, getCurseForgeModFiles } from '../services/mod-providers/curseforge';
+import {
+  searchCurseForge,
+  getCurseForgeModFiles,
+  resolveCurseForgeDependencies
+} from '../services/mod-providers/curseforge';
 import {
   Search,
   Download,
@@ -20,7 +25,8 @@ import {
   EyeOff,
   AlertTriangle,
   Server,
-  ShieldCheck
+  ShieldCheck,
+  ArrowUpDown
 } from 'lucide-react';
 
 interface ModBrowserModalProps {
@@ -33,6 +39,14 @@ interface ModBrowserModalProps {
 
 const PAGE_SIZE = 20;
 
+const SORT_OPTIONS: Array<{ id: ModSortOption; name: string }> = [
+  { id: 'relevance', name: 'Relevance' },
+  { id: 'downloads', name: 'Downloads' },
+  { id: 'follows', name: 'Popularity' },
+  { id: 'updated', name: 'Recently Updated' },
+  { id: 'newest', name: 'Newest' }
+];
+
 export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
   isOpen,
   onClose,
@@ -43,6 +57,7 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
   const [query, setQuery] = useState('');
   const [provider, setProvider] = useState<ModProvider>(settings.preferredModProvider || 'modrinth');
   const [category, setCategory] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<ModSortOption>('relevance');
   const [hideClientOnly, setHideClientOnly] = useState<boolean>(true);
 
   // Results & pagination state
@@ -63,7 +78,15 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
 
   // Fetch mods function
   const fetchMods = useCallback(
-    async (searchTerm: string, currentCategory: string, hideClient: boolean, currentProvider: ModProvider, fetchOffset: number, isInitial: boolean) => {
+    async (
+      searchTerm: string,
+      currentCategory: string,
+      hideClient: boolean,
+      currentProvider: ModProvider,
+      fetchOffset: number,
+      isInitial: boolean,
+      currentSort: ModSortOption
+    ) => {
       if (isInitial) {
         setIsLoading(true);
         setError(null);
@@ -83,7 +106,8 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
             currentCategory,
             hideClient,
             PAGE_SIZE,
-            fetchOffset
+            fetchOffset,
+            currentSort
           );
           fetchedMods = res.mods;
           total = res.total;
@@ -101,7 +125,8 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
             currentCategory,
             hideClient,
             PAGE_SIZE,
-            fetchOffset
+            fetchOffset,
+            currentSort
           );
           fetchedMods = res.mods;
           total = res.total;
@@ -140,15 +165,15 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
     if (isOpen) {
       setOffset(0);
       setHasMore(true);
-      fetchMods(query, category, hideClientOnly, provider, 0, true);
+      fetchMods(query, category, hideClientOnly, provider, 0, true, sortBy);
     }
-  }, [isOpen, provider, category, hideClientOnly]);
+  }, [isOpen, provider, category, hideClientOnly, sortBy]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setOffset(0);
     setHasMore(true);
-    fetchMods(query, category, hideClientOnly, provider, 0, true);
+    fetchMods(query, category, hideClientOnly, provider, 0, true, sortBy);
   };
 
   // Infinite scroll trigger
@@ -158,15 +183,25 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
 
     // Trigger load when scrolled within 200px of bottom
     if (target.scrollTop + target.clientHeight >= target.scrollHeight - 200) {
-      fetchMods(query, category, hideClientOnly, provider, offset, false);
+      fetchMods(query, category, hideClientOnly, provider, offset, false, sortBy);
     }
   };
+
+  const isPluginServer = server.loader === 'paper' || server.loader === 'purpur';
+  const modFolder: 'mods' | 'plugins' = isPluginServer ? 'plugins' : 'mods';
 
   const handleInstallMod = async (mod: ModItem) => {
     setInstallingMods((prev) => ({ ...prev, [mod.id]: true }));
     setStatusMessage(`Resolving compatible version for ${mod.name}...`);
 
     try {
+      const existingInstalled = await window.electronAPI.getInstalledMods(server.path, modFolder);
+      const alreadyIncluded = new Set(existingInstalled.map((m) => m.fileName.toLowerCase()));
+      alreadyIncluded.add(mod.id.toLowerCase());
+      if (mod.slug) alreadyIncluded.add(mod.slug.toLowerCase());
+
+      let depsInstalled = 0;
+
       if (mod.provider === 'modrinth') {
         const versions = await getModrinthProjectVersions(mod.id, server.version, server.loader);
         if (versions.length === 0) {
@@ -183,32 +218,37 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
           downloadUrl: primaryFile.url,
           fileName: primaryFile.filename,
           modId: mod.id,
-          name: mod.name
+          name: mod.name,
+          folder: modFolder
         });
 
         if (!installRes.success) throw new Error(installRes.error || 'Failed to save mod');
+        alreadyIncluded.add(primaryFile.filename.toLowerCase());
 
-        // Check for required dependencies (like Fabric API, Architectury, etc.)
+        // Recursively resolve and install all required dependencies (including transitive)
         if (targetVersion.dependencies && targetVersion.dependencies.length > 0) {
-          for (const dep of targetVersion.dependencies) {
-            if (dep.dependency_type === 'required' && dep.project_id) {
-              try {
-                setStatusMessage(`Resolving required dependency (${dep.project_id})...`);
-                const depVersions = await getModrinthProjectVersions(dep.project_id, server.version, server.loader);
-                if (depVersions.length > 0) {
-                  const depFile = depVersions[0].files.find((f) => f.primary) || depVersions[0].files[0];
-                  if (depFile) {
-                    await window.electronAPI.installMod({
-                      serverPath: server.path,
-                      downloadUrl: depFile.url,
-                      fileName: depFile.filename,
-                      modId: dep.project_id
-                    });
-                  }
-                }
-              } catch (depErr) {
-                console.warn('Could not auto-install dependency:', depErr);
-              }
+          setStatusMessage(`Resolving required dependencies for ${mod.name}...`);
+          const resolvedDeps = await resolveModDependencies(
+            targetVersion,
+            mod.name,
+            server.version,
+            server.loader,
+            alreadyIncluded
+          );
+          for (const dep of resolvedDeps) {
+            setStatusMessage(`Installing dependency ${dep.name}...`);
+            try {
+              const depRes = await window.electronAPI.installMod({
+                serverPath: server.path,
+                downloadUrl: dep.downloadUrl,
+                fileName: dep.fileName,
+                modId: dep.id,
+                name: dep.name,
+                folder: modFolder
+              });
+              if (depRes.success) depsInstalled++;
+            } catch (depErr) {
+              console.warn('Could not auto-install dependency:', dep.name, depErr);
             }
           }
         }
@@ -218,7 +258,7 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
         if (files.length === 0) {
           throw new Error(`No compatible file found on CurseForge for ${server.version}`);
         }
-        const file = files[0];
+        const file = files.find((f: any) => f?.downloadUrl) || files[0];
         if (!file.downloadUrl) {
           throw new Error('This mod author has disabled third-party downloads on CurseForge');
         }
@@ -229,14 +269,44 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
           downloadUrl: file.downloadUrl,
           fileName: file.fileName,
           modId: mod.id,
-          name: mod.name
+          name: mod.name,
+          folder: modFolder
         });
 
         if (!installRes.success) throw new Error(installRes.error);
+        alreadyIncluded.add(file.fileName.toLowerCase());
+
+        // Recursively resolve and install required CurseForge dependencies
+        setStatusMessage(`Resolving required dependencies for ${mod.name}...`);
+        const resolvedDeps = await resolveCurseForgeDependencies(
+          file,
+          settings.curseForgeApiKey,
+          server.version,
+          server.loader,
+          alreadyIncluded
+        );
+        for (const dep of resolvedDeps) {
+          setStatusMessage(`Installing dependency ${dep.name}...`);
+          try {
+            const depRes = await window.electronAPI.installMod({
+              serverPath: server.path,
+              downloadUrl: dep.downloadUrl,
+              fileName: dep.fileName,
+              modId: dep.modId,
+              name: dep.name,
+              folder: modFolder
+            });
+            if (depRes.success) depsInstalled++;
+          } catch (depErr) {
+            console.warn('Could not auto-install CurseForge dependency:', dep.name, depErr);
+          }
+        }
       }
 
       setInstalledModIds((prev) => new Set(prev).add(mod.id));
-      setStatusMessage(`Installed ${mod.name} successfully!`);
+      const depLabel =
+        depsInstalled > 0 ? ` (+ ${depsInstalled} ${depsInstalled === 1 ? 'dependency' : 'dependencies'})` : '';
+      setStatusMessage(`Installed ${mod.name}${depLabel} successfully!`);
       onModInstalled();
     } catch (err: any) {
       console.error(err);
@@ -321,24 +391,44 @@ export const ModBrowserModal: React.FC<ModBrowserModalProps> = ({
             </div>
           </div>
 
-          {/* Sub-Filters: Category Selector + Hide Client-Only Checkbox */}
+          {/* Sub-Filters: Category Selector, Sort By, + Hide Client-Only Checkbox */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-slate-400 flex items-center gap-1 font-medium">
-                <Filter className="w-3.5 h-3.5 text-emerald-400" />
-                Category:
-              </span>
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 transition"
-              >
-                {POPULAR_MOD_CATEGORIES.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {cat.name}
-                  </option>
-                ))}
-              </select>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400 flex items-center gap-1 font-medium">
+                  <Filter className="w-3.5 h-3.5 text-emerald-400" />
+                  Category:
+                </span>
+                <select
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value)}
+                  className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 transition"
+                >
+                  {POPULAR_MOD_CATEGORIES.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400 flex items-center gap-1 font-medium">
+                  <ArrowUpDown className="w-3.5 h-3.5 text-emerald-400" />
+                  Sort by:
+                </span>
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as ModSortOption)}
+                  className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 transition"
+                >
+                  {SORT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {/* Hide Client-Only Mods Toggle */}
